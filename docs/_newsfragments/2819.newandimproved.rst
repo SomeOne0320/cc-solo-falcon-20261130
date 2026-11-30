@@ -1,0 +1,11 @@
+:class:`falcon.asgi.App` now accepts an optional ``shutdown_grace_period``
+keyword argument. When set, the ASGI lifespan shutdown handler first waits (up
+to the configured number of seconds) for response callbacks scheduled via
+:meth:`falcon.asgi.Response.schedule` and
+:meth:`falcon.asgi.Response.schedule_sync` to finish, before invoking the
+shutdown middleware hooks. On timeout, still-running async callbacks are
+cancelled so that the framework exits the wait on time; synchronous callbacks
+that have already started executing in a thread cannot be forcibly stopped.
+Exceptions raised by individual callbacks are logged without preventing the
+remaining callbacks or the shutdown hooks from running. The default (``None``)
+retains the previous fire-and-forget behavior.

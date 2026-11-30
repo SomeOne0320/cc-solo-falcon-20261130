@@ -329,6 +329,38 @@ class App(falcon.app.App[_ReqT, _RespT]):
         sink_before_static_route (bool): Indicates if the sinks should be processed
             before (when ``True``) or after (when ``False``) the static routes.
             This has an effect only if no route was matched. (default ``True``)
+
+        shutdown_grace_period (float): The maximum number of seconds to wait,
+            upon receiving the ASGI ``lifespan.shutdown`` event, for response
+            callbacks scheduled via :meth:`~.Response.schedule` and
+            :meth:`~.Response.schedule_sync` to finish before the shutdown
+            middleware hooks are invoked (default ``None``).
+
+            When set, the framework first allows the callbacks that this app
+            has already scheduled to run to completion (bounded by this time
+            limit), and only then proceeds with the normal shutdown hooks.
+            This can be used to give in-flight background work, such as writing
+            an invoice status to a database after a "202 Accepted" response,
+            a chance to finish before a connection pool is closed during a
+            rolling update.
+
+            When the grace period elapses before every callback has finished,
+            the framework stops waiting so that the shutdown proceeds on time.
+            Still-running async callbacks are cancelled, while synchronous
+            callbacks that have already started executing in a thread cannot
+            be forcibly stopped (they continue to run in the background until
+            they return). An exception raised by an individual callback is
+            logged, but does not prevent the other callbacks or the shutdown
+            hooks from running.
+
+            When ``None`` (the default), the current behavior is retained:
+            scheduled callbacks are fire-and-forget, and the shutdown hooks
+            run immediately without waiting for them.
+
+            Note:
+                Only the callbacks scheduled by this application instance are
+                taken into account; callbacks belonging to other apps remain
+                independent.
     '''
 
     _STATIC_ROUTE_TYPE = routing.StaticRouteAsync
@@ -345,6 +377,8 @@ class App(falcon.app.App[_ReqT, _RespT]):
     )
 
     __slots__ = (
+        '_scheduled_callbacks',
+        '_shutdown_grace_period',
         '_standard_response_type',
         '_middleware_ws',
         'ws_options',
@@ -376,6 +410,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        shutdown_grace_period: float | None = ...,
     ) -> None: ...
 
     @overload
@@ -391,6 +426,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        shutdown_grace_period: float | None = ...,
     ) -> None: ...
 
     @overload
@@ -406,6 +442,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        shutdown_grace_period: float | None = ...,
     ) -> None: ...
 
     @overload
@@ -421,6 +458,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        shutdown_grace_period: float | None = ...,
     ) -> None: ...
 
     def __init__(
@@ -435,6 +473,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         independent_middleware: bool = True,
         cors_enable: bool = False,
         sink_before_static_route: bool = True,
+        shutdown_grace_period: float | None = None,
     ) -> None:
         super().__init__(
             media_type,
@@ -447,8 +486,20 @@ class App(falcon.app.App[_ReqT, _RespT]):
             sink_before_static_route,
         )
 
+        if shutdown_grace_period is not None and shutdown_grace_period < 0:
+            raise ValueError(
+                'shutdown_grace_period must be a non-negative number of seconds '
+                'or None'
+            )
+
         self.ws_options = WebSocketOptions()
         self._standard_response_type = response_type in (None, Response)
+        self._shutdown_grace_period = shutdown_grace_period
+        # NOTE(vytas): Only maintain the bookkeeping required to await
+        #   scheduled callbacks on shutdown when the grace period is enabled.
+        self._scheduled_callbacks: set[asyncio.Future[Any]] | None = (
+            set() if shutdown_grace_period is not None else None
+        )
 
         self.add_error_handler(
             WebSocketDisconnected, self._ws_disconnected_error_handler
@@ -1123,12 +1174,101 @@ class App(falcon.app.App[_ReqT, _RespT]):
         #     return
 
         loop = asyncio.get_running_loop()
+        scheduled = self._scheduled_callbacks
 
         for cb, is_async in callbacks or ():
             if is_async:
-                loop.create_task(cb())  # type: ignore[arg-type]
+                future: asyncio.Future[Any] = loop.create_task(
+                    cb()  # type: ignore[arg-type]
+                )
             else:
-                loop.run_in_executor(None, cb)
+                future = loop.run_in_executor(None, cb)
+
+            if scheduled is not None:
+                # NOTE(vytas): When a shutdown grace period is configured, keep
+                #   track of every scheduled callback so that the lifespan
+                #   shutdown handler may await it. Each app maintains its own
+                #   set, keeping callbacks of different apps independent.
+                scheduled.add(future)
+                future.add_done_callback(scheduled.discard)
+                future.add_done_callback(self._log_scheduled_callback_error)
+
+    @staticmethod
+    def _log_scheduled_callback_error(future: asyncio.Future[Any]) -> None:
+        # NOTE(vytas): A cancelled task has no exception to report; any other
+        #   exception is logged without affecting the remaining callbacks or
+        #   the shutdown sequence.
+        if not future.cancelled():
+            exception = future.exception()
+            if exception is not None:
+                falcon._logger.error(
+                    '[FALCON] A scheduled response callback raised an exception',
+                    exc_info=exception,
+                )
+
+    async def _await_scheduled_callbacks(self) -> None:
+        """Drain scheduled response callbacks within the grace period.
+
+        Upon ``lifespan.shutdown``, give the callbacks that this app has
+        already scheduled a chance to finish before the shutdown hooks are
+        invoked. The wait is bounded by ``_shutdown_grace_period``; once it
+        elapses, still-pending async callbacks are cancelled so that the
+        framework exits the wait on time. Synchronous callbacks that have
+        already started running in a thread cannot be forcibly stopped.
+        """
+        assert self._shutdown_grace_period is not None
+        scheduled = self._scheduled_callbacks
+        assert scheduled is not None
+
+        if not scheduled:
+            return
+
+        # NOTE(vytas): An app instance may be driven by successive event
+        #   loops (e.g. when the test client simulates multiple requests).
+        #   Only the futures that belong to the current, running loop can be
+        #   awaited here; leftovers from other loops have either already been
+        #   discarded upon completion, or are no longer ours to wait for.
+        loop = asyncio.get_running_loop()
+        outstanding = {
+            future
+            for future in scheduled
+            if not future.done() and future.get_loop() is loop
+        }
+        if not outstanding:
+            return
+
+        _, pending = await asyncio.wait(
+            outstanding, timeout=self._shutdown_grace_period
+        )
+
+        if not pending:
+            return
+
+        falcon._logger.warning(
+            '[FALCON] Shutdown grace period of %s seconds elapsed while %d '
+            'scheduled response callback(s) were still running; cancelling '
+            'the pending async ones. Synchronous callbacks that have already '
+            'started executing in a thread cannot be forcibly stopped and '
+            'will continue to run in the background.',
+            self._shutdown_grace_period,
+            len(pending),
+        )
+
+        tasks_to_cancel: list[asyncio.Task[Any]] = []
+        for future in pending:
+            if isinstance(future, asyncio.Task):
+                future.cancel()
+                tasks_to_cancel.append(future)
+            # NOTE(vytas): run_in_executor() futures that are still running
+            #   cannot be cancelled; leave them to finish in the background.
+            #   Their exceptions (if any) are logged by the done callback.
+
+        if tasks_to_cancel:
+            # NOTE(vytas): Wait for the cancellation to take effect so that
+            #   the framework exits this coroutine in a well-defined state.
+            #   return_exceptions=True ensures a CancelledError raised by a
+            #   task is returned instead of propagating to the caller.
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
 
     async def _call_lifespan_handlers(
         self, ver: str, scope: AsgiRequestScope, receive: AsgiReceive, send: AsgiSend
@@ -1184,6 +1324,13 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 await send({'type': EventType.LIFESPAN_STARTUP_COMPLETE})
 
             elif event['type'] == 'lifespan.shutdown':
+                if self._shutdown_grace_period is not None:
+                    # NOTE(vytas): Give the response callbacks that this app
+                    #   has already scheduled a chance to finish before the
+                    #   shutdown hooks (which may, e.g., close a connection
+                    #   pool) are invoked.
+                    await self._await_scheduled_callbacks()
+
                 for handler in reversed(self._unprepared_middleware):
                     if hasattr(handler, 'process_shutdown'):
                         try:

@@ -251,6 +251,13 @@ class Response(response.Response):
             When an SSE emitter has been set on the response, the callback will
             be scheduled before the first call to the emitter.
 
+        Note:
+            If the application is configured with a ``shutdown_grace_period``,
+            the ASGI lifespan shutdown handler will wait for this callback to
+            finish (up to the configured limit) before running the shutdown
+            middleware hooks. Still-pending async callbacks are cancelled once
+            the grace period elapses.
+
         Warning:
             Because coroutines run on the main request thread, care should
             be taken to ensure they are non-blocking. Long-running operations
@@ -307,6 +314,14 @@ class Response(response.Response):
         Note:
             When an SSE emitter has been set on the response, the callback will
             be scheduled before the first call to the emitter.
+
+        Note:
+            If the application is configured with a ``shutdown_grace_period``,
+            the ASGI lifespan shutdown handler will wait for this callback to
+            finish (up to the configured limit) before running the shutdown
+            middleware hooks. A synchronous callback that has already started
+            executing in a thread when the grace period elapses cannot be
+            forcibly stopped, and it will continue to run in the background.
 
         Warning:
             Synchronous callables run on the event loop's default
