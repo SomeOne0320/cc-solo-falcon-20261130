@@ -41,6 +41,7 @@ from falcon.errors import CompatibilityError
 from falcon.errors import HTTPError
 from falcon.request import Request
 from falcon.response import Response
+from falcon.util import mediatypes
 from falcon.util.sync import _wrap_non_coroutine_unsafe
 
 __all__ = (
@@ -297,9 +298,13 @@ def default_serialize_error(req: Request, resp: Response, exception: HTTPError) 
     Note:
         If a custom media type is used and the type includes a
         "+json" or "+xml" suffix, the error will be serialized
-        to JSON or XML, respectively. If this behavior is not
-        desirable, a custom error serializer may be used to
-        override this one.
+        to JSON or XML, respectively. When the client accepts more
+        than one such type, the one with the highest quality (as
+        specified via the ``q`` parameter) is selected, with JSON
+        preferred over XML on a tie. Media types with a zero quality
+        are never selected, and suffixes appearing only in parameter
+        values are ignored. If this behavior is not desirable, a
+        custom error serializer may be used to override this one.
 
     Args:
         req: Instance of ``falcon.Request``
@@ -325,17 +330,18 @@ def default_serialize_error(req: Request, resp: Response, exception: HTTPError) 
         # is probably better than nothing, but if that is not
         # desired, this behavior can be customized by adding a
         # custom HTTPError serializer for the custom type.
-        accept = req.accept.lower()
+        #
+        # Only concrete media types with a structured suffix in the subtype
+        # are considered (parameters are ignored), and zero-quality ranges
+        # are excluded. When several suffixed types are acceptable, the one
+        # with the highest quality wins, with JSON preferred over XML on a
+        # tie.
+        suffixes = ('json', 'xml')
+        matched_suffix = mediatypes._best_suffix_match(suffixes, req.accept)
 
-        # NOTE(kgriffs): Simple heuristic, but it's fast, and
-        # should be sufficiently accurate for our purposes. Does
-        # not take into account weights if both types are
-        # acceptable (simply chooses JSON). If it turns out we
-        # need to be more sophisticated, we can always change it
-        # later (YAGNI).
-        if '+json' in accept:
+        if matched_suffix == 'json':
             preferred = MEDIA_JSON
-        elif '+xml' in accept:
+        elif matched_suffix == 'xml':
             # NOTE(caselit): Ignore xml_error_serialization when
             #   checking if the media should be XML. This gives a chance to
             #   an XML media handler, if any, to be used.

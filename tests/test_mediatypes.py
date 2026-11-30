@@ -281,3 +281,56 @@ def test_invalid_media_range(media_range):
 @pytest.mark.parametrize('media_types', [(), [], {}, _generate_strings(())])
 def test_empty_media_types(accept, media_types):
     assert mediatypes.best_match(media_types, accept) == ''
+
+
+@pytest.mark.parametrize(
+    'accept,expected',
+    [
+        ('', None),
+        ('*/*', None),
+        ('application/json', None),
+        ('application/vnd.example+json', 'json'),
+        ('application/vnd.example+xml', 'xml'),
+        ('application/vnd.example+YAML', None),
+        ('application/*+json', None),
+        ('*/json', None),
+        (
+            'application/vnd.example+xml;q=0.5, application/vnd.example+json;q=0.9',
+            'json',
+        ),
+        (
+            'application/vnd.example+json;q=0.5, application/vnd.example+xml;q=0.9',
+            'xml',
+        ),
+        # Equal quality defaults to the order of preference of the suffixes.
+        ('application/vnd.example+xml, application/vnd.example+json', 'json'),
+        # Zero quality ranges are excluded.
+        ('application/vnd.example+json;q=0', None),
+        ('application/vnd.example+json;q=0, application/vnd.example+xml;q=0.3', 'xml'),
+        ('application/vnd.example+xml;q=0, application/vnd.example+json;q=0.3', 'json'),
+        # Structured suffixes in parameters must be ignored.
+        ('application/vnd.example;profile="application/json"', None),
+        ('application/vnd.example;profile="application/x+json"', None),
+        (
+            'application/vnd.example;profile="application/x+json", '
+            'application/vnd.example+xml',
+            'xml',
+        ),
+        # A '+' that does not delimit a non-empty suffix is not structured.
+        ('application/+json', None),
+        ('application/json+', None),
+        ('application/+', None),
+        # A malformed header is treated as no match.
+        ('word document', None),
+        ('application/vnd.example+json;q=high', None),
+    ],
+)
+def test_best_suffix_match(accept, expected):
+    assert mediatypes._best_suffix_match(('json', 'xml'), accept) == expected
+
+
+def test_best_suffix_match_custom_order():
+    accept = 'application/vnd.example+xml, application/vnd.example+json'
+    assert mediatypes._best_suffix_match(('xml', 'json'), accept) == 'xml'
+    assert mediatypes._best_suffix_match(('yaml',), accept) is None
+    assert mediatypes._best_suffix_match([], accept) is None

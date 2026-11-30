@@ -21,7 +21,11 @@ overriding the default serializer via
 
     If a custom media type is used and the type includes a "+json" or
     "+xml" suffix, the default serializer will convert the error to JSON
-    or XML, respectively.
+    or XML, respectively. If the client accepts more than one such type,
+    the type with the highest quality (as specified via the ``q``
+    parameter) is used, with JSON preferred over XML on a tie. Media types
+    with a zero quality are ignored, as are suffixes that only appear in
+    parameter values.
 
 To customize what data is passed to the serializer, subclass
 :class:`~.HTTPError` or any of its child classes, and override the

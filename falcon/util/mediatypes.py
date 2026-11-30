@@ -230,6 +230,90 @@ def _parse_media_ranges(header: str) -> tuple[_MediaRange, ...]:
 
 
 @functools.lru_cache
+def _structured_suffix_candidates(header: str) -> tuple[tuple[str, str], ...]:
+    """List concrete media ranges in the header that have a structured suffix.
+
+    Only concrete media types are considered: wildcards are ignored, as are
+    parameters (the structured suffix, if any, is taken from the subtype only).
+    Each returned item is a ``(media_type, suffix)`` pair, where ``suffix`` is
+    the lowercased structured suffix (e.g., ``'json'`` for
+    ``application/vnd.example+json``).
+
+    Args:
+        header: The value of a header that conforms to the format of the
+            HTTP ``Accept`` header.
+
+    Returns:
+        tuple: Pairs of media types and their structured suffixes, in the order
+        the media ranges appear in the header.
+
+    Raises:
+        InvalidMediaRange: The header contains an invalid media range.
+    """
+    candidates: list[tuple[str, str]] = []
+
+    for media_range in _parse_media_ranges(header):
+        subtype = media_range.subtype
+        if media_range.main_type == '*' or '*' in subtype:
+            continue
+
+        main_part, separator, suffix = subtype.rpartition('+')
+        if separator and main_part and suffix:
+            media_type = f'{media_range.main_type}/{subtype}'
+            candidates.append((media_type, suffix.lower()))
+
+    return tuple(candidates)
+
+
+def _best_suffix_match(suffixes: Iterable[str], header: str) -> str | None:
+    """Choose the client's preferred structured suffix from the header.
+
+    Concrete media types that carry a ``+suffix`` in their subtype are examined
+    (parameter values are ignored). Candidates with a zero quality are
+    discarded. When several candidates are equally preferred, the one whose
+    suffix appears first in `suffixes` is chosen.
+
+    Args:
+        suffixes: An iterable over the structured suffixes to consider, in
+            decreasing order of preference for breaking ties (e.g.,
+            ``('json', 'xml')``).
+        header: The value of a header that conforms to the format of the
+            HTTP ``Accept`` header.
+
+    Returns:
+        The preferred suffix from `suffixes`, or ``None`` if the header does
+        not match any of them (or cannot be parsed).
+    """
+    try:
+        candidates = _structured_suffix_candidates(header)
+    except ValueError:
+        # An invalid Accept header is treated the same way as an unmatched
+        # one: a malformed header must not break error handling.
+        return None
+
+    ordered = tuple(suffixes)
+    best_suffix: str | None = None
+    best_rank: tuple[float, int] | None = None
+
+    for media_type, suffix in candidates:
+        try:
+            suffix_rank = ordered.index(suffix)
+        except ValueError:
+            continue
+
+        candidate_quality = quality(media_type, header)
+        if candidate_quality <= 0.0:
+            continue
+
+        rank = (candidate_quality, -suffix_rank)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_suffix = suffix
+
+    return best_suffix
+
+
+@functools.lru_cache
 def quality(media_type: str, header: str) -> float:
     """Get quality of the most specific matching media range.
 

@@ -1134,3 +1134,160 @@ class TestDefaultSerializeError:
             assert res.content_type == content_type
         else:
             assert res.content_type == MEDIA_JSON
+
+    @pytest.mark.parametrize(
+        'accept, content_type, content',
+        [
+            # A single custom suffixed type still falls back as before.
+            ('custom/any+json', MEDIA_JSON, JSON_CONTENT),
+            ('custom/any+xml', MEDIA_XML, XML_CONTENT),
+            # The highest-weight suffixed type wins, regardless of order.
+            (
+                'custom/any+xml;q=0.5, custom/any+json;q=0.9',
+                MEDIA_JSON,
+                JSON_CONTENT,
+            ),
+            (
+                'custom/any+json;q=0.5, custom/any+xml;q=0.9',
+                MEDIA_XML,
+                XML_CONTENT,
+            ),
+            # Parameters do render a type more specific, but only the subtype
+            # carries the structured suffix.
+            (
+                'application/vnd.company.resource+xml;v=1.1;q=0.5, '
+                'application/vnd.company.resource+json;v=1.1;q=0.9',
+                MEDIA_JSON,
+                JSON_CONTENT,
+            ),
+            # Equal weights prefer JSON, as before.
+            ('custom/any+xml, custom/any+json', MEDIA_JSON, JSON_CONTENT),
+            # Directly rejecting the standard JSON type does not prevent the
+            # custom suffixed type from being used.
+            (
+                'application/json;q=0, custom/any+json;q=0.5',
+                MEDIA_JSON,
+                JSON_CONTENT,
+            ),
+            (
+                'application/xml;q=0, custom/any+xml;q=0.5',
+                MEDIA_XML,
+                XML_CONTENT,
+            ),
+        ],
+    )
+    def test_custom_suffix_weights(self, accept, content_type, content, client):
+        client.app.resp_options.xml_error_serialization = True
+        res = client.simulate_get(headers={'Accept': accept})
+        assert res.status == falcon.HTTP_410
+        assert res.headers['vary'] == 'Accept'
+        assert res.content_type == content_type
+        assert res.content == content
+
+    @pytest.mark.parametrize(
+        'accept, content_type, content',
+        [
+            # A zero-weight JSON range must not be selected, even if it is the
+            # only suffixed type the client explicitly accepts.
+            ('custom/any+json;q=0', MEDIA_JSON, b''),
+            ('custom/any+json;q=0, custom/any+xml;q=0', MEDIA_JSON, b''),
+            # A zero-weight XML range leaves JSON to win.
+            (
+                'custom/any+xml;q=0, custom/any+json;q=0.1',
+                MEDIA_JSON,
+                JSON_CONTENT,
+            ),
+            # ...and a zero-weight JSON range leaves XML to win.
+            (
+                'custom/any+xml;q=0.1, custom/any+json;q=0',
+                MEDIA_XML,
+                XML_CONTENT,
+            ),
+            # A suffix appearing only in a parameter value must not select the
+            # format.
+            ('custom/any;profile="application/x+json"', MEDIA_JSON, b''),
+            (
+                'custom/any;profile="application/x+json";q=0.5, '
+                'custom/any+xml;q=0.1',
+                MEDIA_XML,
+                XML_CONTENT,
+            ),
+        ],
+    )
+    def test_custom_suffix_zero_quality_or_params(
+        self, accept, content_type, content, client
+    ):
+        client.app.resp_options.xml_error_serialization = True
+        res = client.simulate_get(headers={'Accept': accept})
+        assert res.status == falcon.HTTP_410
+        assert res.headers['vary'] == 'Accept'
+        assert res.content_type == content_type
+        assert res.content == content
+
+    def test_registered_handler_beats_suffix_fallback(self, client):
+        client.app.resp_options.xml_error_serialization = True
+        client.app.resp_options.media_handlers[MEDIA_YAML] = FakeYamlMediaHandler()
+        res = client.simulate_get(
+            headers={'Accept': f'{MEDIA_YAML};q=0.5, custom/any+json;q=0.9'}
+        )
+        assert res.status == falcon.HTTP_410
+        assert res.content_type == MEDIA_YAML
+        assert res.content == YAML[-1]
+
+    def test_xml_config_respected_by_suffix_fallback(self, client):
+        client.app.resp_options.xml_error_serialization = False
+        res = client.simulate_get(headers={'Accept': 'custom/any+xml'})
+        assert res.status == falcon.HTTP_410
+        # The XML media type is still selected, but the body is not serialized
+        # when automatic XML error serialization is disabled.
+        assert res.content_type == MEDIA_XML
+        assert res.content == b''
+
+    @pytest.mark.parametrize(
+        'accept, status, content_type, content',
+        [
+            # The reported case: a plain 404 must not use the JSON format that
+            # the client has explicitly rejected.
+            (
+                'application/vnd.acme+json;q=0, application/vnd.acme+xml',
+                falcon.HTTP_404,
+                MEDIA_XML,
+                b'<?xml version="1.0" encoding="UTF-8"?>'
+                b'<error><title>404 Not Found</title></error>',
+            ),
+            # ...nor return JSON when XML carries the higher weight.
+            (
+                'application/vnd.acme+json;q=0.2, application/vnd.acme+xml;q=0.8',
+                falcon.HTTP_404,
+                MEDIA_XML,
+                b'<?xml version="1.0" encoding="UTF-8"?>'
+                b'<error><title>404 Not Found</title></error>',
+            ),
+            # A suffix that only appears in a parameter value is not a format.
+            (
+                'application/vnd.acme;profile="x+json"',
+                falcon.HTTP_404,
+                MEDIA_JSON,
+                b'',
+            ),
+            # Zero weights everywhere select no serialization at all.
+            (
+                'application/vnd.acme+xml;q=0, application/vnd.acme+json;q=0',
+                falcon.HTTP_404,
+                MEDIA_JSON,
+                b'',
+            ),
+        ],
+    )
+    def test_route_not_found_suffix_fallback(
+        self, util, asgi, accept, status, content_type, content
+    ):
+        app = util.create_app(asgi)
+        app.resp_options.xml_error_serialization = True
+        res = testing.TestClient(app).simulate_get(
+            path='/no-such-route', headers={'Accept': accept}
+        )
+        assert res.status == status
+        assert res.headers['vary'] == 'Accept'
+        assert res.content_type == content_type
+        assert res.content == content
