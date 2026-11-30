@@ -25,6 +25,7 @@ import traceback
 from typing import (
     Any,
     Callable,
+    cast,
     ClassVar,
     overload,
     TYPE_CHECKING,
@@ -48,6 +49,7 @@ from falcon._typing import AsyncMiddleware
 from falcon._typing import Resource
 from falcon._typing import SinkPrefix
 import falcon.app
+from falcon.app import _MiddlewareState
 from falcon.app_helpers import AsyncPreparedMiddlewareResult
 from falcon.app_helpers import AsyncPreparedMiddlewareWsResult
 from falcon.app_helpers import prepare_middleware
@@ -346,16 +348,19 @@ class App(falcon.app.App[_ReqT, _RespT]):
 
     __slots__ = (
         '_standard_response_type',
-        '_middleware_ws',
         'ws_options',
     )
 
     _error_handlers: dict[type[Exception], AsgiErrorHandler[_ReqT, _RespT]]  # type: ignore[assignment]
     _middleware: AsyncPreparedMiddlewareResult  # type: ignore[assignment]
-    _middleware_ws: AsyncPreparedMiddlewareWsResult
     _request_type: type[_ReqT]
     _response_type: type[_RespT]
-    _unprepared_middleware: list[AsyncMiddleware[_ReqT, _RespT]]  # type: ignore[assignment]
+    _unprepared_middleware: tuple[AsyncMiddleware[_ReqT, _RespT], ...]  # type: ignore[assignment]
+
+    @property
+    def _middleware_ws(self) -> AsyncPreparedMiddlewareWsResult:
+        """The currently published middleware stacks used for WebSockets."""
+        return cast(AsyncPreparedMiddlewareWsResult, self._middleware_state.ws)
 
     ws_options: WebSocketOptions
     """A set of behavioral options related to WebSocket connections.
@@ -485,16 +490,26 @@ class App(falcon.app.App[_ReqT, _RespT]):
 
         spec_version = _validate_asgi_scope(scope_type, spec_version, http_version)
 
+        # NOTE(kgriffs): Capture the current middleware state once, at request
+        #   (or connection) entry. If add_middleware() succeeds while this
+        #   invocation is in progress, later requests will observe the new
+        #   state, while this one keeps using the state it entered with.
+        mw_state = self._middleware_state
+
         if scope_type != 'http':
             # PERF(vytas): Evaluate the potentially recurring WebSocket path
             #   first (in contrast to one-shot lifespan events).
             if scope_type == 'websocket':
-                await self._handle_websocket(spec_version, scope, receive, send)
+                await self._handle_websocket(
+                    mw_state, spec_version, scope, receive, send
+                )
                 return
 
             # NOTE(vytas): Else 'lifespan' -- other scope_type values have been
             #   eliminated by _validate_asgi_scope at this point.
-            await self._call_lifespan_handlers(spec_version, scope, receive, send)
+            await self._call_lifespan_handlers(
+                mw_state, spec_version, scope, receive, send
+            )
             return
 
         # NOTE(kgriffs): Per the ASGI spec, we should not proceed with request
@@ -523,7 +538,9 @@ class App(falcon.app.App[_ReqT, _RespT]):
         params: dict[str, Any] = {}
 
         dependent_mw_resp_stack: list[Any] = []
-        mw_req_stack, mw_rsrc_stack, mw_resp_stack = self._middleware
+        mw_req_stack, mw_rsrc_stack, mw_resp_stack = cast(
+            AsyncPreparedMiddlewareResult, mw_state.http
+        )
 
         req_succeeded = False
 
@@ -1131,8 +1148,17 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 loop.run_in_executor(None, cb)
 
     async def _call_lifespan_handlers(
-        self, ver: str, scope: AsgiRequestScope, receive: AsgiReceive, send: AsgiSend
+        self,
+        mw_state: _MiddlewareState,
+        ver: str,
+        scope: AsgiRequestScope,
+        receive: AsgiReceive,
+        send: AsgiSend,
     ) -> None:
+        # NOTE(kgriffs): Use the components that were registered successfully
+        #   by the time the lifespan scope entered the application.
+        components = mw_state.components
+
         while True:
             event = await receive()
             if event['type'] == 'lifespan.startup':
@@ -1168,7 +1194,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
                     )
                     return
 
-                for handler in self._unprepared_middleware:
+                for handler in components:
                     if hasattr(handler, 'process_startup'):
                         try:
                             await handler.process_startup(scope, event)
@@ -1184,7 +1210,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 await send({'type': EventType.LIFESPAN_STARTUP_COMPLETE})
 
             elif event['type'] == 'lifespan.shutdown':
-                for handler in reversed(self._unprepared_middleware):
+                for handler in reversed(components):
                     if hasattr(handler, 'process_shutdown'):
                         try:
                             await handler.process_shutdown(scope, event)
@@ -1201,7 +1227,12 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 return
 
     async def _handle_websocket(
-        self, ver: str, scope: AsgiRequestScope, receive: AsgiReceive, send: AsgiSend
+        self,
+        mw_state: _MiddlewareState,
+        ver: str,
+        scope: AsgiRequestScope,
+        receive: AsgiReceive,
+        send: AsgiSend,
     ) -> None:
         first_event = await receive()
         if first_event['type'] != EventType.WS_CONNECT:
@@ -1230,7 +1261,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
 
         params: dict[str, Any] = {}
 
-        request_mw, resource_mw = self._middleware_ws
+        request_mw, resource_mw = mw_state.ws
         resource: Resource | None
 
         try:
@@ -1291,18 +1322,22 @@ class App(falcon.app.App[_ReqT, _RespT]):
             if not await self._handle_exception(req, None, ex, params, ws=web_socket):
                 raise
 
-    def _prepare_middleware(  # type: ignore[override]
-        self,
-        middleware: list[AsyncMiddleware[_ReqT, _RespT]],
-        independent_middleware: bool = False,
-    ) -> AsyncPreparedMiddlewareResult:
-        self._middleware_ws = prepare_middleware_ws(middleware)
+    def _prepare_middleware_state(
+        self, components: tuple[Any, ...]
+    ) -> _MiddlewareState:
+        middleware = list(components)
 
-        return prepare_middleware(
+        # NOTE(kgriffs): Prepare both the HTTP and WebSocket methods before
+        #   publishing the new state, so that a failure in either preparation
+        #   leaves the previously registered components in effect.
+        http = prepare_middleware(
             middleware=middleware,
-            independent_middleware=independent_middleware,
+            independent_middleware=self._independent_middleware,
             asgi=True,
         )
+        ws = prepare_middleware_ws(middleware)
+
+        return _MiddlewareState(components, http, ws)
 
     async def _http_status_handler(  # type: ignore[override]
         self,

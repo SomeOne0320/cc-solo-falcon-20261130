@@ -20,8 +20,9 @@ async def test_websocket_echo():
 
 @pytest.mark.asyncio
 async def test_resetting_auth_middleware():
+    # NOTE(vytas): Copy the app so that registering an additional middleware
+    #   component does not affect the module-level app used by other tests.
     local_app = copy(app)
-    local_app._middleware = None
     local_app.add_middleware(AuthMiddleware())
 
     async with testing.ASGIConductor(local_app) as conn:

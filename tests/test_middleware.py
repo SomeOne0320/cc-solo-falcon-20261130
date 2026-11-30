@@ -1035,3 +1035,150 @@ def test_async_postfix_method_must_be_coroutine(util):
     for mw in (FaultyComponentA, FaultyComponentB, FaultyComponentC):
         with pytest.raises(falcon.errors.CompatibilityError):
             util.create_app(True, middleware=[mw()])
+
+
+class _RecordingMiddleware:
+    """A middleware component that records which phases it observed."""
+
+    def __init__(self, name, calls):
+        self.name = name
+        self.calls = calls
+
+    def process_request(self, req, resp):
+        self.calls.append(('request', self.name))
+
+    def process_resource(self, req, resp, resource, params):
+        self.calls.append(('resource', self.name))
+
+    def process_response(self, req, resp, resource, req_succeeded):
+        self.calls.append(('response', self.name))
+
+
+class _RecordingMiddlewareAsync:
+    def __init__(self, name, calls):
+        self.name = name
+        self.calls = calls
+
+    async def process_request(self, req, resp):
+        self.calls.append(('request', self.name))
+
+    async def process_resource(self, req, resp, resource, params):
+        self.calls.append(('resource', self.name))
+
+    async def process_response(self, req, resp, resource, req_succeeded):
+        self.calls.append(('response', self.name))
+
+
+class _BadWsMiddleware:
+    # NOTE: A synchronous WebSocket hook is invalid for an ASGI app.
+    def process_request_ws(self, req, ws):
+        pass
+
+
+def test_failed_registration_keeps_previous_and_allows_more(asgi, util):
+    """A failed add_middleware() must not disturb the registered components."""
+
+    calls = []
+    component = (
+        _RecordingMiddlewareAsync('ok', calls)
+        if asgi
+        else _RecordingMiddleware('ok', calls)
+    )
+
+    app = util.create_app(asgi)
+    app.add_middleware(component)
+
+    if asgi:
+        with pytest.raises(falcon.CompatibilityError):
+            app.add_middleware(_BadWsMiddleware())
+    else:
+
+        class BadSyncMiddleware:
+            async def process_response(self, req, resp, resource, req_succeeded):
+                pass
+
+        with pytest.raises(falcon.CompatibilityError):
+            app.add_middleware(BadSyncMiddleware())
+
+    # NOTE: The previously registered component must still be in effect.
+    assert type(component) in [type(c) for c in app._unprepared_middleware]
+    assert not any(isinstance(c, _BadWsMiddleware) for c in app._unprepared_middleware)
+
+    app.add_route(TEST_ROUTE, MiddlewareClassResource())
+    client = testing.TestClient(app)
+
+    response = client.simulate_get(TEST_ROUTE)
+    assert response.status_code == 200
+    assert calls == [('request', 'ok'), ('resource', 'ok'), ('response', 'ok')]
+
+    # NOTE: Registration can continue after the failed attempt.
+    calls.clear()
+    more = (
+        _RecordingMiddlewareAsync('more', calls)
+        if asgi
+        else _RecordingMiddleware('more', calls)
+    )
+    app.add_middleware(more)
+    assert [type(c) for c in app._unprepared_middleware] == [
+        type(component),
+        type(more),
+    ]
+
+    response = client.simulate_get(TEST_ROUTE)
+    assert response.status_code == 200
+    assert calls == [
+        ('request', 'ok'),
+        ('request', 'more'),
+        ('resource', 'ok'),
+        ('resource', 'more'),
+        ('response', 'more'),
+        ('response', 'ok'),
+    ]
+
+
+def test_middleware_registered_during_request_not_used_by_it(asgi, util):
+    """A component added mid-request applies only to subsequent requests."""
+
+    calls = []
+
+    app = util.create_app(asgi)
+    late = (
+        _RecordingMiddlewareAsync('late', calls)
+        if asgi
+        else _RecordingMiddleware('late', calls)
+    )
+
+    class Resource:
+        def on_get(self, req, resp):
+            # NOTE: Register a new component while this request is in flight.
+            app.add_middleware(late)
+            calls.append(('responder', 'seen'))
+            resp.text = 'ok'
+
+    if asgi:
+
+        class ResourceAsync:
+            async def on_get(self, req, resp):
+                app.add_middleware(late)
+                calls.append(('responder', 'seen'))
+                resp.text = 'ok'
+
+    app.add_route(TEST_ROUTE, ResourceAsync() if asgi else Resource())
+    client = testing.TestClient(app)
+
+    # The in-flight request entered with no middleware, so it must not
+    # observe the component that was registered midway through.
+    response = client.simulate_get(TEST_ROUTE)
+    assert response.status_code == 200
+    assert calls == [('responder', 'seen')]
+
+    # Subsequent requests see the newly registered component.
+    calls.clear()
+    response = client.simulate_get(TEST_ROUTE)
+    assert response.status_code == 200
+    assert calls == [
+        ('request', 'late'),
+        ('resource', 'late'),
+        ('responder', 'seen'),
+        ('response', 'late'),
+    ]

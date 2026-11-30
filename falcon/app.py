@@ -91,6 +91,34 @@ _TYPELESS_STATUS_CODES = frozenset(
 )
 
 
+class _MiddlewareState:
+    """An immutable snapshot of successfully registered middleware.
+
+    A new state object is published only after all the methods of the
+    candidate middleware components have been prepared successfully.
+    In-flight requests keep using the state that was current when they
+    entered the application.
+    """
+
+    __slots__ = ('components', 'http', 'ws')
+
+    components: tuple[Any, ...]
+    """The middleware components that were registered successfully."""
+
+    http: Any
+    """The prepared middleware methods used to service HTTP requests."""
+
+    ws: Any
+    """The prepared WebSocket middleware methods (ASGI apps only)."""
+
+    def __init__(
+        self, components: tuple[Any, ...], http: Any = None, ws: Any = None
+    ) -> None:
+        self.components = components
+        self.http = http
+        self.ws = ws
+
+
 class App(Generic[_ReqT, _RespT]):
     '''The main entry point into a Falcon-based WSGI app.
 
@@ -243,7 +271,7 @@ class App(Generic[_ReqT, _RespT]):
         '_cors_enable',
         '_error_handlers',
         '_independent_middleware',
-        '_middleware',
+        '_middleware_state',
         '_report_error',
         '_request_type',
         '_response_type',
@@ -254,7 +282,6 @@ class App(Generic[_ReqT, _RespT]):
         '_sink_before_static_route',
         '_sinks',
         '_static_routes',
-        '_unprepared_middleware',
         'req_options',
         'resp_options',
     )
@@ -262,7 +289,7 @@ class App(Generic[_ReqT, _RespT]):
     _cors_enable: bool
     _error_handlers: dict[type[Exception], ErrorHandler[_ReqT, _RespT]]
     _independent_middleware: bool
-    _middleware: helpers.PreparedMiddlewareResult
+    _middleware_state: _MiddlewareState
     _report_error: ErrorReporter[_ReqT] | None
     _request_type: type[_ReqT]
     _response_type: type[_RespT]
@@ -284,7 +311,19 @@ class App(Generic[_ReqT, _RespT]):
     _static_routes: list[
         tuple[routing.StaticRoute, routing.StaticRoute, Literal[False]]
     ]
-    _unprepared_middleware: list[SyncMiddleware[_ReqT, _RespT]]
+
+    @property
+    def _middleware(self) -> helpers.PreparedMiddlewareResult:
+        """The currently published middleware stacks used for HTTP requests."""
+        return cast(helpers.PreparedMiddlewareResult, self._middleware_state.http)
+
+    @property
+    def _unprepared_middleware(self) -> tuple[SyncMiddleware[_ReqT, _RespT], ...]:
+        """The middleware components that were registered successfully."""
+        return cast(
+            tuple[SyncMiddleware[_ReqT, _RespT], ...],
+            self._middleware_state.components,
+        )
 
     # Attributes
     req_options: RequestOptions
@@ -377,8 +416,8 @@ class App(Generic[_ReqT, _RespT]):
         self._static_routes = []
         self._sink_and_static_routes = ()
 
-        self._unprepared_middleware = []
         self._independent_middleware = independent_middleware
+        self._middleware_state = self._prepare_middleware_state(())
         self.add_middleware(middleware or [])
         if cors_enable:
             self.add_middleware([CORSMiddleware()])
@@ -429,7 +468,15 @@ class App(Generic[_ReqT, _RespT]):
         params: dict[str, Any] = {}
 
         dependent_mw_resp_stack: list[ProcessResponseMethod] = []
-        mw_req_stack, mw_rsrc_stack, mw_resp_stack = self._middleware
+
+        # NOTE(kgriffs): Capture the current middleware state once, so that a
+        #   successful add_middleware() call made while this request is being
+        #   processed does not affect it; subsequent requests will observe the
+        #   new state.
+        mw_state = self._middleware_state
+        mw_req_stack, mw_rsrc_stack, mw_resp_stack = cast(
+            helpers.PreparedMiddlewareResult, mw_state.http
+        )
 
         req_succeeded = False
 
@@ -593,6 +640,22 @@ class App(Generic[_ReqT, _RespT]):
                 of components to add. The component(s) will be invoked, in
                 order, as if they had been appended to the original middleware
                 list passed to the class initializer.
+
+        Raises:
+            CompatibilityError: A component's hooks are incompatible with the
+                app type (for example, a synchronous WebSocket hook when using
+                an ASGI app).
+            TypeError: A component does not implement any middleware methods.
+
+        Note:
+            The components are validated and prepared before they are
+            registered. If registration fails, the previously registered
+            components remain in effect, and this method may be called again
+            to register other components.
+
+            Requests and WebSocket connections that are already in progress
+            keep using the middleware that was in effect when they entered
+            the app; only subsequent requests observe newly added components.
         """
 
         # NOTE(kgriffs): Since this is called by the initializer, there is
@@ -608,12 +671,14 @@ class App(Generic[_ReqT, _RespT]):
                 #   one bare component.
                 middleware = [cast(SyncMiddleware[_ReqT, _RespT], middleware)]
 
+            registered = self._middleware_state.components
+
             if (
                 self._cors_enable
                 and len(
                     [
                         mc
-                        for mc in self._unprepared_middleware + middleware
+                        for mc in registered + tuple(middleware)
                         if isinstance(mc, CORSMiddleware)
                     ]
                 )
@@ -624,14 +689,37 @@ class App(Generic[_ReqT, _RespT]):
                     'cors_enable (which already constructs one instance)'
                 )
 
-            self._unprepared_middleware += middleware
+            components = registered + tuple(middleware)
+        else:
+            components = self._middleware_state.components
 
-        # NOTE(kgriffs): Even if middleware is None or an empty list, we still
-        #   need to make sure self._middleware is initialized if this is the
-        #   first call to add_middleware().
-        self._middleware = self._prepare_middleware(
-            self._unprepared_middleware,
+        # NOTE(kgriffs): Prepare all of the candidate components before
+        #   publishing them. This way, if any component fails validation,
+        #   the previously registered components remain in effect, and
+        #   callers may continue to register other components afterwards.
+        state = self._prepare_middleware_state(components)
+
+        # NOTE(kgriffs): Assign the new state only after it has been fully
+        #   prepared. In-flight requests continue to use the state they
+        #   captured when they entered the application.
+        self._middleware_state = state
+
+    def _prepare_middleware_state(
+        self, components: tuple[Any, ...]
+    ) -> _MiddlewareState:
+        http = self._prepare_middleware(
+            list(components),
             independent_middleware=self._independent_middleware,
+        )
+        return _MiddlewareState(components, http)
+
+    def _prepare_middleware(
+        self,
+        middleware: list[SyncMiddleware[_ReqT, _RespT]],
+        independent_middleware: bool = False,
+    ) -> helpers.PreparedMiddlewareResult:
+        return helpers.prepare_middleware(
+            middleware=middleware, independent_middleware=independent_middleware
         )
 
     def add_route(self, uri_template: str, resource: object, **kwargs: Any) -> None:
@@ -1195,15 +1283,6 @@ class App(Generic[_ReqT, _RespT]):
     # ------------------------------------------------------------------------
     # Helpers that require self
     # ------------------------------------------------------------------------
-
-    def _prepare_middleware(
-        self,
-        middleware: list[SyncMiddleware[_ReqT, _RespT]],
-        independent_middleware: bool = False,
-    ) -> helpers.PreparedMiddlewareResult:
-        return helpers.prepare_middleware(
-            middleware=middleware, independent_middleware=independent_middleware
-        )
 
     def _get_responder(
         self, req: _ReqT
